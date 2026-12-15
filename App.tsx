@@ -11,7 +11,8 @@ import {
 } from 'lucide-react';
 import {
   normalizeId, parseDateFromLine, TIPOS_SERVICIOS_DEFAULT, TIPOS_ASISTENCIAL, TIPOS_ESPECIALIDADES, TIPOS_CAPITA_AMPLIADA, TIPOS_PAI, CUPS_TIPO_MAP,
-  edadDetallada, grupoEtarioDesdeFN, esActaHistorica
+  edadDetallada, grupoEtarioDesdeFN, esActaHistorica,
+  RAD_TRIMS, mesClave, mesesDePeriodo, normContrato, normNit, firmaContrato, pctCumplimientoActa
 } from './utils/logic';
 import {
   ServiceTypeMeta, RipsRecord, UserRecord, MaestroCupItem,
@@ -27,45 +28,6 @@ import ErrorBoundary from './components/ErrorBoundary';
 const MESES_NOMBRES_ES = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
 
 // ── Períodos, contratos y actas históricas (compartido) ───────────────────
-const MESES_PERIODO = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
-// Trimestres del ciclo de contratación (marzo 2026 – febrero 2027), igual que el panel de radicación
-const RAD_TRIMS = [
-  { id: '1T', label: '1T',  anio: 2026, meses: [3],         mesesES: ['Marzo 2026'] },
-  { id: '2T', label: '2T',  anio: 2026, meses: [4,5,6],     mesesES: ['Abril 2026','Mayo 2026','Junio 2026'] },
-  { id: '3T', label: '3T',  anio: 2026, meses: [7,8,9],     mesesES: ['Julio 2026','Agosto 2026','Septiembre 2026'] },
-  { id: '4T', label: '4T',  anio: 2026, meses: [10,11,12],  mesesES: ['Octubre 2026','Noviembre 2026','Diciembre 2026'] },
-  { id: 'OS', label: 'O/S', anio: 2027, meses: [1,2],       mesesES: ['Enero 2027','Febrero 2027'] },
-];
-const mesClave = (anio: number, mes: number) => `${anio}-${String(mes).padStart(2, '0')}`;
-
-// Meses (AAAA-MM) que cubre el período de un acta, sin importar cómo se escribió:
-// "Marzo 2026", "Abril 2026, Mayo 2026, Junio 2026", "Abril, Mayo y Junio 2026", "2T 2026", "O/S 2027"
-function mesesDePeriodo(texto: string): string[] {
-  const t = String(texto || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
-  const out = new Set<string>();
-  const anios = t.match(/\b20\d{2}\b/g) || [];
-  const anioDef = anios.length ? anios[anios.length - 1] : '2026';
-  // Cada mes toma el primer año escrito después de él ("Abril, Mayo y Junio 2026")
-  let sinAnio: number[] = [];
-  (t.match(/[a-z]+|\d{4}/g) || []).forEach(tok => {
-    const mi = tok === 'setiembre' ? 8 : MESES_PERIODO.indexOf(tok);
-    if (mi >= 0) sinAnio.push(mi + 1);
-    else if (/^20\d{2}$/.test(tok)) { sinAnio.forEach(m => out.add(`${tok}-${String(m).padStart(2, '0')}`)); sinAnio = []; }
-  });
-  sinAnio.forEach(m => out.add(`${anioDef}-${String(m).padStart(2, '0')}`));
-  // Trimestres escritos como código: "1T 2026", "3T", "O/S"
-  if (out.size === 0) {
-    (t.match(/\b[1-4]\s*t\b/g) || []).forEach(code => {
-      const tr = RAD_TRIMS.find(x => x.id === `${code[0]}T`);
-      tr?.meses.forEach(m => out.add(mesClave(tr.anio, m)));
-    });
-    if (/\bo\s*\/?\s*s\b/.test(t)) RAD_TRIMS[4].meses.forEach(m => out.add(mesClave(RAD_TRIMS[4].anio, m)));
-  }
-  return [...out].sort();
-}
-
-const normContrato = (x: any) => String(x || '').toUpperCase().replace(/[‐-―−]/g, '-').replace(/\s+/g, '');
-const normNit = (x: any) => String(x || '').replace(/\D/g, '').slice(0, 9);
 // Cuántos grupos de dígitos coinciden en la misma posición (ASB-20001-2026-04 vs ASB 20001-2026-4 → 3)
 const simContrato = (x: string, y: string) => {
   const gx = normContrato(x).match(/\d+/g) || [], gy = normContrato(y).match(/\d+/g) || [];
@@ -158,13 +120,7 @@ function reasignarActasPorRegimen(actas: Acta[], prestadores: Prestador[]): { ac
 type Regimen = 'SUBSIDIADO' | 'CONTRIBUTIVO';
 const REGIMENES: Regimen[] = ['SUBSIDIADO', 'CONTRIBUTIVO'];
 const regimenDe = (x: any): Regimen => /CONTRIB/i.test(String(x?.regimen || '')) ? 'CONTRIBUTIVO' : 'SUBSIDIADO';
-// Identidad de un contrato sin importar cómo se escribió: letras + números ("ASB-44035-2026-025" = "ASB 44035-2026-25").
-// Prefijos distintos (ASB / ASE / EB) son contratos distintos.
-const firmaContrato = (c: any) => {
-  const n = normContrato(c);
-  const nums = (n.match(/\d+/g) || []).map(Number);
-  return nums.length ? `${n.replace(/[^A-Z]/g, '')}|${nums.join('-')}` : '';
-};
+// firmaContrato (letras + números del contrato) está en utils/logic.ts
 const claveContratoRegimen = (nit: any, contrato: any, regimen: Regimen) => `${normNit(nit)}|${firmaContrato(contrato)}|${regimen}`;
 const listaTiposDe = (tipo?: string) =>
   tipo === 'ESPECIALIDADES' ? TIPOS_ESPECIALIDADES : tipo === 'CAPITA AMPLIADA' ? TIPOS_CAPITA_AMPLIADA : tipo === 'PAI' ? TIPOS_PAI : TIPOS_ASISTENCIAL;
@@ -4029,9 +3985,7 @@ function App() {
                   ];
                   const totalActas = delGrupo.length;
                   const filaActa = (a: Acta, regCard: string) => {
-                    const tp = a.servicios.reduce((s, x) => s + x.programado, 0);
-                    const te = a.servicios.reduce((s, x) => s + x.ejecutado, 0);
-                    const cumpl = tp > 0 ? Math.min(Math.round((te / tp) * 100), 100) : 0;
+                    const cumpl = pctCumplimientoActa(a); // mismo cálculo del acta impresa
                     const col = cumpl >= 100 ? '#16a34a' : cumpl >= 80 ? '#ca8a04' : '#dc2626';
                     const hist = esActaHistorica(a);
                     const regA = String(a.regimen || regCard || 'SUBSIDIADO').toUpperCase();
@@ -4986,9 +4940,7 @@ function App() {
                           ) : (
                             <div className="space-y-1">
                               {pActas.map(a => {
-                                const totalProg = a.servicios.reduce((s, x) => s + x.programado, 0);
-                                const totalEjec = a.servicios.reduce((s, x) => s + x.ejecutado, 0);
-                                const cumpl = totalProg > 0 ? Math.min(Math.round((totalEjec / totalProg) * 100), 100) : 0;
+                                const cumpl = pctCumplimientoActa(a); // mismo cálculo del acta impresa
                                 const color = cumpl >= 100 ? '#16a34a' : cumpl >= 80 ? '#ca8a04' : '#dc2626';
                                 return (
                                   <div key={a.id} className="flex items-center justify-between bg-white dark:bg-slate-900/60 rounded-lg px-2.5 py-1.5 border border-slate-100 dark:border-slate-800">
@@ -5193,9 +5145,7 @@ function App() {
                         const huerfanasSueltas = huerfanasM.filter(h => !faltaM.some(f => revisionRegimenes.claveDe(f.nit, h.contrato, h.regimen) === f.clave));
 
                         const miniCard = (acta: Acta) => {
-                          const totalProg = acta.servicios.reduce((s, x) => s + x.programado, 0);
-                          const totalEjec = acta.servicios.reduce((s, x) => s + Math.min(x.ejecutado, x.programado), 0);
-                          const cumpl = totalProg > 0 ? Math.min(Math.round((totalEjec / totalProg) * 100), 100) : 0;
+                          const cumpl = pctCumplimientoActa(acta); // mismo cálculo del acta impresa
                           const hist = esActaHistorica(acta);
                           const badgeColor = hist ? 'bg-slate-50 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700' : cumpl >= 100 ? 'bg-green-100 dark:bg-green-500/15 text-green-700 dark:text-green-400 border-green-200 dark:border-green-500/20' : cumpl >= 80 ? 'bg-amber-100 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-200 dark:border-amber-500/20' : 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/20';
                           return (
@@ -5211,9 +5161,7 @@ function App() {
                           );
                         };
                         const chipActaContrato = (acta: Acta) => {
-                          const totalProg = acta.servicios.reduce((s, x) => s + x.programado, 0);
-                          const totalEjec = acta.servicios.reduce((s, x) => s + Math.min(x.ejecutado, x.programado), 0);
-                          const cumpl = totalProg > 0 ? Math.min(Math.round((totalEjec / totalProg) * 100), 100) : 0;
+                          const cumpl = pctCumplimientoActa(acta); // mismo cálculo del acta impresa
                           const badgeColor = cumpl >= 100 ? 'bg-green-100 dark:bg-green-500/15 text-green-700 dark:text-green-400' : cumpl >= 80 ? 'bg-amber-100 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400' : 'bg-red-100 dark:bg-red-500/15 text-red-600 dark:text-red-400';
                           return (
                             <div key={acta.id} className="flex items-center gap-1.5 bg-white dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1">
@@ -6777,9 +6725,7 @@ echo "* * * * * root /usr/local/bin/metrics.sh; sleep 30; /usr/local/bin/metrics
             {!inlineActa && actas.length > 0 && (
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                 {actas.map(a => {
-                  const totalProg = a.servicios.reduce((s, x) => s + x.programado, 0);
-                  const totalEjec = a.servicios.reduce((s, x) => s + x.ejecutado, 0);
-                  const cumpl = totalProg > 0 ? Math.min(Math.round((totalEjec / totalProg) * 100), 100) : 0;
+                  const cumpl = pctCumplimientoActa(a); // mismo cálculo del acta impresa
                   const color = cumpl >= 100 ? '#10b981' : cumpl >= 80 ? '#eab308' : '#ef4444';
                   return (
                     <button key={a.id} onClick={() => setInlineActa(sanitizeActaServicios({ ...a }))}

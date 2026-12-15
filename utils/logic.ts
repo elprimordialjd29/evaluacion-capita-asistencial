@@ -257,3 +257,139 @@ export const TIPOS_CAPITA_AMPLIADA = [
   "NUTRICION",
   "PSICOLOGIA",
 ];
+
+// ── Períodos y contratos (compartido: App.tsx, Reportes y scripts/regimenes) ──
+export const MESES_PERIODO = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
+// Trimestres del ciclo de contratación (marzo 2026 – febrero 2027), igual que el panel de radicación
+export const RAD_TRIMS = [
+  { id: '1T', label: '1T',  anio: 2026, meses: [3],         mesesES: ['Marzo 2026'] },
+  { id: '2T', label: '2T',  anio: 2026, meses: [4,5,6],     mesesES: ['Abril 2026','Mayo 2026','Junio 2026'] },
+  { id: '3T', label: '3T',  anio: 2026, meses: [7,8,9],     mesesES: ['Julio 2026','Agosto 2026','Septiembre 2026'] },
+  { id: '4T', label: '4T',  anio: 2026, meses: [10,11,12],  mesesES: ['Octubre 2026','Noviembre 2026','Diciembre 2026'] },
+  { id: 'OS', label: 'O/S', anio: 2027, meses: [1,2],       mesesES: ['Enero 2027','Febrero 2027'] },
+];
+export const mesClave = (anio: number, mes: number) => `${anio}-${String(mes).padStart(2, '0')}`;
+
+// Meses (AAAA-MM) que cubre el período de un acta, sin importar cómo se escribió:
+// "Marzo 2026", "Abril 2026, Mayo 2026, Junio 2026", "Abril, Mayo y Junio 2026", "2T 2026", "O/S 2027"
+export function mesesDePeriodo(texto: string): string[] {
+  const t = String(texto || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  const out = new Set<string>();
+  const anios = t.match(/\b20\d{2}\b/g) || [];
+  const anioDef = anios.length ? anios[anios.length - 1] : '2026';
+  // Cada mes toma el primer año escrito después de él ("Abril, Mayo y Junio 2026")
+  let sinAnio: number[] = [];
+  (t.match(/[a-z]+|\d{4}/g) || []).forEach(tok => {
+    const mi = tok === 'setiembre' ? 8 : MESES_PERIODO.indexOf(tok);
+    if (mi >= 0) sinAnio.push(mi + 1);
+    else if (/^20\d{2}$/.test(tok)) { sinAnio.forEach(m => out.add(`${tok}-${String(m).padStart(2, '0')}`)); sinAnio = []; }
+  });
+  sinAnio.forEach(m => out.add(`${anioDef}-${String(m).padStart(2, '0')}`));
+  // Trimestres escritos como código: "1T 2026", "3T", "O/S"
+  if (out.size === 0) {
+    (t.match(/\b[1-4]\s*t\b/g) || []).forEach(code => {
+      const tr = RAD_TRIMS.find(x => x.id === `${code[0]}T`);
+      tr?.meses.forEach(m => out.add(mesClave(tr.anio, m)));
+    });
+    if (/\bo\s*\/?\s*s\b/.test(t)) RAD_TRIMS[4].meses.forEach(m => out.add(mesClave(RAD_TRIMS[4].anio, m)));
+  }
+  return [...out].sort();
+}
+
+export const normContrato = (x: any) => String(x || '').toUpperCase().replace(/[‐-―−]/g, '-').replace(/\s+/g, '');
+export const normNit = (x: any) => String(x || '').replace(/\D/g, '').slice(0, 9);
+// Identidad de un contrato sin importar cómo se escribió: letras + números ("ASB-44035-2026-025" = "ASB 44035-2026-25").
+// Prefijos distintos (ASB / ASE / EB) son contratos distintos.
+export const firmaContrato = (c: any) => {
+  const n = normContrato(c);
+  const nums = (n.match(/\d+/g) || []).map(Number);
+  return nums.length ? `${n.replace(/[^A-Z]/g, '')}|${nums.join('-')}` : '';
+};
+
+// ── Cumplimiento de un acta: el mismo cálculo del acta impresa (ActaPreview) ──
+// Ejecutado de un servicio = RIPS + renuencias + líneas vinculadas − duplicados excluidos.
+export const ejecutadoServicio = (s: any): number =>
+  Math.max(0, (Number(s?.ejecutado) || 0) + (Number(s?.renuencias) || 0) + (Number(s?.vinculados) || 0) - (Number(s?.duplicadosQuitados) || 0));
+// Programado y ejecutado de un acta; el ejecutado de cada servicio se topa en su meta
+export const totalesActa = (a: any): { programado: number; ejecutado: number } => {
+  let programado = 0, ejecutado = 0;
+  (Array.isArray(a?.servicios) ? a.servicios : []).forEach((s: any) => {
+    const p = Number(s?.programado) || 0;
+    programado += p;
+    ejecutado += Math.min(ejecutadoServicio(s), p);
+  });
+  return { programado, ejecutado };
+};
+export const pctDe = (programado: number, ejecutado: number): number =>
+  programado > 0 ? Math.min(Math.round((ejecutado / programado) * 100), 100) : 0;
+export const pctCumplimientoActa = (a: any): number => { const t = totalesActa(a); return pctDe(t.programado, t.ejecutado); };
+
+// ── Trimestre de evaluación de un acta (reportes) ──
+const ABREV_MES: Record<string, number> = { ene: 1, feb: 2, mar: 3, abr: 4, may: 5, jun: 6, jul: 7, ago: 8, agos: 8, sep: 9, sept: 9, set: 9, oct: 10, nov: 11, dic: 12 };
+// Como mesesDePeriodo, pero tolerante con lo que se digitó a mano: abreviaturas ("JUL,AGO,SEP",
+// "Jul, Agos, Sept 2025") y textos sin año ("JULIO, AGOSTO Y SEPTIEMBRE"): ahí toma el año de la fecha
+// del acta, y el anterior si los meses quedarían después de esa fecha (un período se evalúa cuando ya pasó).
+export function mesesDePeriodoFlexible(texto: string, fechaRef?: string): string[] {
+  const t = String(texto || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  const mesDe = (tok: string): number => {
+    if (tok === 'setiembre') return 9;
+    const i = MESES_PERIODO.indexOf(tok);
+    if (i >= 0) return i + 1;
+    if (ABREV_MES[tok]) return ABREV_MES[tok];
+    if (tok.length >= 3) { const j = MESES_PERIODO.findIndex(m => m.startsWith(tok)); if (j >= 0) return j + 1; }
+    return 0;
+  };
+  const out = new Set<string>();
+  let sinAnio: number[] = [];
+  (t.match(/[a-z]+|\d{4}/g) || []).forEach(tok => {
+    if (/^20\d{2}$/.test(tok)) { sinAnio.forEach(m => out.add(mesClave(Number(tok), m))); sinAnio = []; return; }
+    const m = mesDe(tok);
+    if (m) sinAnio.push(m);
+  });
+  if (sinAnio.length) {
+    const anios = t.match(/\b20\d{2}\b/g);
+    let anio = 2026;
+    if (anios && anios.length) anio = Number(anios[anios.length - 1]);
+    else {
+      const f = String(fechaRef || '').match(/^(\d{4})-(\d{2})/);
+      if (f) { anio = Number(f[1]); if (sinAnio.some(m => m > Number(f[2]))) anio -= 1; }
+    }
+    sinAnio.forEach(m => out.add(mesClave(anio, m)));
+  }
+  if (out.size === 0) return mesesDePeriodo(texto); // códigos 1T…4T / O/S
+  return [...out].sort();
+}
+const TRIM_CODIGOS = ['1T', '2T', '3T', '4T', 'O/S'];
+// Desde marzo 2026 (ciclo de contratación mar–feb): 1T = marzo, 2T = abr–jun, 3T = jul–sep, 4T = oct–dic,
+// O/S = ene–feb del año siguiente. Antes (contratos 2025): trimestres de calendario y ene–feb 2026 = O/S 2025.
+export function trimestreDeMes(anio: number, mes: number): { codigo: string; ciclo: number } {
+  if (anio > 2026 || (anio === 2026 && mes >= 3)) {
+    if (mes <= 2) return { codigo: 'O/S', ciclo: anio - 1 };
+    if (mes === 3) return { codigo: '1T', ciclo: anio };
+    return { codigo: mes <= 6 ? '2T' : mes <= 9 ? '3T' : '4T', ciclo: anio };
+  }
+  if (anio === 2026 && mes <= 2) return { codigo: 'O/S', ciclo: 2025 };
+  return { codigo: mes <= 3 ? '1T' : mes <= 6 ? '2T' : mes <= 9 ? '3T' : '4T', ciclo: anio };
+}
+export type TrimestreActa = { clave: string; codigo: string; ciclo: number; orden: number; etiqueta: string; meses: string };
+export function datosTrimestre(codigo: string, ciclo: number): TrimestreActa {
+  const nuevo = ciclo >= 2026;
+  const meses = codigo === '1T' ? (nuevo ? 'Marzo' : 'Enero, Febrero, Marzo')
+    : codigo === '2T' ? 'Abril, Mayo, Junio'
+    : codigo === '3T' ? 'Julio, Agosto, Septiembre'
+    : codigo === '4T' ? 'Octubre, Noviembre, Diciembre'
+    : `Enero, Febrero ${ciclo + 1}`;
+  return { clave: `${ciclo}-${codigo}`, codigo, ciclo, orden: ciclo * 10 + TRIM_CODIGOS.indexOf(codigo), etiqueta: `${codigo} ${ciclo} · ${meses}`, meses };
+}
+// Trimestre en el que cae la mayor parte de los meses del período (null si el texto no tiene meses reconocibles)
+export function trimestreDeActa(periodo: string, fechaRef?: string): TrimestreActa | null {
+  const conteo: Record<string, { n: number; codigo: string; ciclo: number }> = {};
+  mesesDePeriodoFlexible(periodo, fechaRef).forEach(mk => {
+    const [y, m] = mk.split('-').map(Number);
+    const t = trimestreDeMes(y, m);
+    const k = `${t.ciclo}-${t.codigo}`;
+    (conteo[k] = conteo[k] || { n: 0, ...t }).n++;
+  });
+  const mejor = Object.values(conteo).sort((x, y) => y.n - x.n || (y.ciclo * 10 + TRIM_CODIGOS.indexOf(y.codigo)) - (x.ciclo * 10 + TRIM_CODIGOS.indexOf(x.codigo)))[0];
+  return mejor ? datosTrimestre(mejor.codigo, mejor.ciclo) : null;
+}

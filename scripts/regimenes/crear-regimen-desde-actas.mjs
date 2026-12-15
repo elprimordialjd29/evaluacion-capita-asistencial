@@ -36,7 +36,7 @@ const ini = app.indexOf('const MESES_NOMBRES_ES'), fin = app.indexOf('const DEFA
 if (ini < 0 || fin < 0) throw new Error('No se encontraron las funciones de módulo en App.tsx');
 const tmp = mkdtempSync(path.join(os.tmpdir(), 'regimenes-'));
 writeFileSync(path.join(tmp, 'mod.ts'),
-  `import { TIPOS_ASISTENCIAL, TIPOS_ESPECIALIDADES, TIPOS_CAPITA_AMPLIADA, TIPOS_PAI, esActaHistorica } from ${JSON.stringify(path.join(raiz, 'utils/logic'))};\n` +
+  `import { TIPOS_ASISTENCIAL, TIPOS_ESPECIALIDADES, TIPOS_CAPITA_AMPLIADA, TIPOS_PAI, esActaHistorica, RAD_TRIMS, mesClave, mesesDePeriodo, normContrato, normNit, firmaContrato } from ${JSON.stringify(path.join(raiz, 'utils/logic'))};\n` +
   `type Acta = any; type Prestador = any; type ServiceTypeMeta = any;\n` +
   app.slice(ini, fin).split("import('./types').Acta").join('any') +
   `\nexport { revisarRegimenes, metasDesdeActas, firmaContrato, regimenDe, limpiarContratoTexto, normNit, mesesDePeriodo, esActaHistorica };\n`);
