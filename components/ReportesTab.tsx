@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useRef } from 'react';
 import { utils, writeFile } from 'xlsx';
+import { crearHoja, hojaDesdeObjetos, agregarHoja, nombreArchivoXls, estadoCumplimiento, ColumnaXls, SeccionXls, ValorXls } from '../utils/excelReporte';
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
   LineChart, Line, Cell
@@ -284,44 +285,127 @@ export default function ReportesTab({ actas: actasEntrada, prestadores }: Props)
     };
   }, [consolidado, fIps, fContrato, ipsSel, contratosLista]);
 
+  // ── Excel: hojas legibles (título, filtros, formatos, semáforo) ─────────
+  const NOTAS_XLS = [
+    'CÓMO LEER: % de cumplimiento = ejecutado ÷ programado. El ejecutado de cada servicio es el de RIPS + renuencias + líneas vinculadas − duplicados excluidos, y no pasa la meta del servicio (igual que el acta impresa).',
+    'Trimestres: 1T = marzo · 2T = abril, mayo, junio · 3T = julio, agosto, septiembre · 4T = octubre, noviembre, diciembre · O/S = enero y febrero del año siguiente (contratos 2025: trimestres de calendario).',
+    'Estado: 🟢 Cumple (100%) · 🟡 80–99% · 🟠 50–79% · 🔴 Menos de 50%.',
+  ];
+  const trimTxt = (t: TrimestreActa | null) => t ? `${t.codigo} ${t.ciclo}` : 'Sin período';
+  // "Julio, Agosto, Septiembre" → "Jul–Sep"; "Marzo" → "Mar"; "Enero, Febrero 2027" → "Ene–Feb 2027"
+  const mesesCortos = (t: TrimestreActa) => {
+    const partes = t.meses.split(',').map(x => x.trim()).filter(Boolean);
+    const anio = (t.meses.match(/\d{4}/) || [''])[0];
+    const corto = (x: string) => x.replace(/\d{4}/, '').trim().slice(0, 3);
+    return partes.length > 1 ? `${corto(partes[0])}–${corto(partes[partes.length - 1])}${anio ? ' ' + anio : ''}` : `${corto(partes[0] || '')}${anio ? ' ' + anio : ''}`;
+  };
+  const tituloTrim = (t: TrimestreActa) => t.clave === SIN_TRIM ? 'Sin período' : `${t.codigo} ${t.ciclo} (${mesesCortos(t)})`;
+  const fechaHoy = () => new Date().toLocaleDateString('es-CO');
+  const fechaArchivo = () => new Date().toISOString().slice(0, 10);
+  const COLS_ACTAS: ColumnaXls[] = [
+    { titulo: 'N° Acta' }, { titulo: 'Prestador' }, { titulo: 'NIT' }, { titulo: 'Municipio' }, { titulo: 'Contrato' }, { titulo: 'Régimen' },
+    { titulo: 'Trimestre' }, { titulo: 'Período evaluado (como se escribió)' }, { titulo: 'Fecha del acta' },
+    { titulo: 'Programado', tipo: 'numero' }, { titulo: 'Ejecutado', tipo: 'numero' }, { titulo: '% Cumplimiento', tipo: 'pct' }, { titulo: 'Estado' },
+  ];
+  const filaActaXls = (a: ActaR): ValorXls[] => {
+    const t = totalesActa(a); const p = pctGlobal(a);
+    return [a.numero, a.empresa, a._nit, a._mun, a.contrato, regDe(a), trimTxt(a._trim), a.periodoEvaluado, a.fechaActa, t.programado, t.ejecutado, p, estadoCumplimiento(p)];
+  };
+  const hojaActas = (titulo: string, subt: string[], lista: ActaR[]) =>
+    crearHoja({ titulo, subtitulos: subt, secciones: [{ columnas: COLS_ACTAS, filas: lista.map(filaActaXls), filtro: true }], notas: NOTAS_XLS });
+  // Una fila por servicio de cada acta (en vez de una columna por servicio)
+  const hojaServicios = (titulo: string, subt: string[], lista: ActaR[]) => crearHoja({
+    titulo, subtitulos: subt, notas: NOTAS_XLS,
+    secciones: [{
+      filtro: true,
+      columnas: [{ titulo: 'N° Acta' }, { titulo: 'Prestador' }, { titulo: 'NIT' }, { titulo: 'Contrato' }, { titulo: 'Régimen' }, { titulo: 'Trimestre' },
+        { titulo: 'Servicio' }, { titulo: 'Programado', tipo: 'numero' }, { titulo: 'Ejecutado', tipo: 'numero' }, { titulo: '% Cumplimiento', tipo: 'pct' }, { titulo: 'Estado' }],
+      filas: lista.flatMap(a => a.servicios.map(sv => {
+        const prog = sv.programado || 0;
+        const ej = Math.min(ejecutadoServicio(sv), prog);
+        const p = prog > 0 ? pctSvc(prog, ejecutadoServicio(sv)) : null;
+        return [a.numero, a.empresa, a._nit, a.contrato, regDe(a), trimTxt(a._trim), sv.tipo, prog, ej, p, estadoCumplimiento(p)] as ValorXls[];
+      })),
+    }],
+  });
+
   const exportConsolidadoXlsx = () => {
-    const rows = consolidado.map(a => {
-      const tot = totalesActa(a);
-      const base: Record<string, string|number> = {
-        'N° Acta': a.numero, 'Prestador': a.empresa, 'NIT': a._nit, 'Municipio': a._mun, 'Contrato': a.contrato,
-        'Régimen': regDe(a), 'Trimestre': a._trim ? `${a._trim.codigo} ${a._trim.ciclo}` : '', 'Período': a.periodoEvaluado,
-        'Fecha Acta': a.fechaActa, 'Programado': tot.programado, 'Ejecutado': tot.ejecutado, '% Global': a.pct,
-      };
-      a.servicios.forEach(s => { base[`${s.tipo} %`] = pctSvc(s.programado, ejecutadoServicio(s)); });
-      return base;
-    });
-    const wb = utils.book_new();
+    const contratoTxt = fContrato ? (contratosLista.find(c => c.key === fContrato)?.texto || fContrato) : '';
+    const subt = [
+      `Filtros — Prestador: ${ipsSel ? `${ipsSel.nombre} (NIT ${ipsSel.nit || '—'})` : 'todos'} · Contrato: ${contratoTxt || 'todos'} · Período: ${fPeriodo ? etiquetaTrim(fPeriodo) : 'todos'} · Régimen: ${fReg ? fReg.toLowerCase() : 'ambos'}`,
+      `Generado el ${fechaHoy()} · ${consolidado.length} acta${consolidado.length !== 1 ? 's' : ''}`,
+    ];
+    const prog = consolidado.reduce((x, a) => x + totalesActa(a).programado, 0);
+    const ejec = consolidado.reduce((x, a) => x + totalesActa(a).ejecutado, 0);
+    const pctTot = pctDe(prog, ejec);
+    const prom = consolidado.length ? Math.round(consolidado.reduce((x, a) => x + a.pct, 0) / consolidado.length) : 0;
+    const secciones: SeccionXls[] = [{
+      titulo: 'Indicadores',
+      columnas: [{ titulo: 'Indicador' }, { titulo: 'Valor' }],
+      filas: [
+        ['Actas', { v: consolidado.length, tipo: 'numero' }],
+        ['Prestadores (por NIT)', { v: new Set(consolidado.map(a => a._ips)).size, tipo: 'numero' }],
+        ['Contratos', { v: new Set(consolidado.map(a => a._ck)).size, tipo: 'numero' }],
+        ['Programado', { v: prog, tipo: 'numero' }],
+        ['Ejecutado', { v: ejec, tipo: 'numero' }],
+        ['% Cumplimiento total (ejecutado ÷ programado)', { v: pctTot, tipo: 'pct' }],
+        ['% Promedio de las actas', { v: prom, tipo: 'pct' }],
+        ['Estado', estadoCumplimiento(pctTot)],
+      ],
+    }];
     if (unificado) {
-      const col = (t: TrimestreActa) => t.clave === SIN_TRIM ? 'Sin período' : `${t.codigo} ${t.ciclo}`;
-      const fila = (contrato: string, regimen: string, celdas: Record<string, Celda>, prog: number, ejec: number) => {
-        const r: Record<string, string|number> = { 'Contrato': contrato, 'Régimen': regimen };
-        unificado.columnas.forEach(t => { const c = celdas[t.clave]; r[`${col(t)} %`] = c ? pctDe(c.programado, c.ejecutado) : ''; });
-        r['Programado'] = prog; r['Ejecutado'] = ejec; r['% Cumplimiento'] = pctDe(prog, ejec);
-        return r;
-      };
-      const resumen: Record<string, string|number>[] = [];
+      const cols: ColumnaXls[] = [{ titulo: 'Contrato' }, { titulo: 'Régimen' },
+        ...unificado.columnas.map(t => ({ titulo: tituloTrim(t), tipo: 'pct' as const })),
+        { titulo: 'Programado', tipo: 'numero' }, { titulo: 'Ejecutado', tipo: 'numero' }, { titulo: '% Cumplimiento', tipo: 'pct' }, { titulo: 'Estado' }];
+      const fila = (contrato: string, regimen: string, celdas: Record<string, Celda>, p: number, e: number): ValorXls[] =>
+        [contrato, regimen, ...unificado.columnas.map(t => celdas[t.clave] ? pctDe(celdas[t.clave].programado, celdas[t.clave].ejecutado) : null), p, e, pctDe(p, e), estadoCumplimiento(pctDe(p, e))];
+      const filas: ValorXls[][] = [];
       unificado.porContrato.forEach(g => {
-        g.forEach(f => resumen.push(fila(f.contrato, f.regimen, f.celdas, f.programado, f.ejecutado)));
-        if (g.length > 1) resumen.push(fila(`Total ${g[0].contrato}`, 'S + C', sumaCeldas(g.map(f => f.celdas)), g.reduce((s, f) => s + f.programado, 0), g.reduce((s, f) => s + f.ejecutado, 0)));
+        g.forEach(f => filas.push(fila(f.contrato, f.regimen, f.celdas, f.programado, f.ejecutado)));
+        if (g.length > 1) filas.push(fila(`Total contrato ${g[0].contrato}`, 'Subsidiado + Contributivo', sumaCeldas(g.map(f => f.celdas)), g.reduce((x, f) => x + f.programado, 0), g.reduce((x, f) => x + f.ejecutado, 0)));
       });
-      resumen.push(fila('TOTAL', '', unificado.totalCol, unificado.programado, unificado.ejecutado));
-      const servicios = unificado.servicios.map(s => ({ 'Servicio': s.tipo, 'Programado': s.programado, 'Ejecutado': s.ejecutado, '% Cumplimiento': pctDe(s.programado, s.ejecutado) }));
-      servicios.push({ 'Servicio': 'TOTAL', 'Programado': unificado.programado, 'Ejecutado': unificado.ejecutado, '% Cumplimiento': unificado.pct });
-      const encabezado = [{ 'Prestador': unificado.titulo, 'NIT': unificado.nit, 'Municipio': unificado.municipio, 'Contrato': unificado.contrato || 'Todos',
-        'Período': fPeriodo ? etiquetaTrim(fPeriodo) : 'Todos', 'Régimen': fReg || 'Ambos', 'Actas': unificado.actas,
-        'Programado': unificado.programado, 'Ejecutado': unificado.ejecutado, '% Cumplimiento': unificado.pct, '% Promedio actas': unificado.promedio }];
-      utils.book_append_sheet(wb, utils.json_to_sheet(encabezado), 'Prestador');
-      utils.book_append_sheet(wb, utils.json_to_sheet(resumen), 'Por contrato y trimestre');
-      utils.book_append_sheet(wb, utils.json_to_sheet(servicios), 'Por servicio');
+      secciones.push({ titulo: 'Cumplimiento por contrato, régimen y trimestre', columnas: cols, filas,
+        totales: [fila(`Total ${unificado.contrato ? 'contrato' : 'prestador'}`, '', unificado.totalCol, unificado.programado, unificado.ejecutado)] });
+      secciones.push({ titulo: 'Cumplimiento por servicio',
+        columnas: [{ titulo: 'Servicio' }, { titulo: 'Programado', tipo: 'numero' }, { titulo: 'Ejecutado', tipo: 'numero' }, { titulo: '% Cumplimiento', tipo: 'pct' }, { titulo: 'Estado' }],
+        filas: unificado.servicios.map(sv => [sv.tipo, sv.programado, sv.ejecutado, pctDe(sv.programado, sv.ejecutado), estadoCumplimiento(pctDe(sv.programado, sv.ejecutado))]),
+        totales: [['Total', unificado.programado, unificado.ejecutado, unificado.pct, estadoCumplimiento(unificado.pct)]] });
+    } else {
+      // Sin prestador elegido: cada prestador (NIT) con su % por trimestre
+      const trims: TrimestreActa[] = [...new Map<string, TrimestreActa>(consolidado.map(a => { const t = a._trim || { clave: SIN_TRIM, codigo: 'Sin período', ciclo: 0, orden: -1, etiqueta: 'Sin período', meses: '' }; return [t.clave, t] as [string, TrimestreActa]; })).values()].sort((x, y) => x.orden - y.orden);
+      const porIps = new Map<string, { nombre: string; nit: string; mun: string; contratos: Set<string>; actas: number; celdas: Record<string, Celda>; prog: number; ejec: number }>();
+      consolidado.forEach(a => {
+        const e = porIps.get(a._ips) || { nombre: ipsLista.find(i => i.key === a._ips)?.nombre || a.empresa, nit: a._nit, mun: a._mun, contratos: new Set<string>(), actas: 0, celdas: {}, prog: 0, ejec: 0 };
+        const tot = totalesActa(a); const k = a._trim?.clave || SIN_TRIM;
+        const c = e.celdas[k] || { programado: 0, ejecutado: 0, actas: [] };
+        c.programado += tot.programado; c.ejecutado += tot.ejecutado; c.actas = [...c.actas, a]; e.celdas[k] = c;
+        e.contratos.add(a._ck); e.actas++; e.prog += tot.programado; e.ejec += tot.ejecutado;
+        porIps.set(a._ips, e);
+      });
+      const lista = [...porIps.values()].sort((x, y) => x.nombre.localeCompare(y.nombre));
+      const totCol = sumaCeldas(lista.map(e => e.celdas));
+      secciones.push({
+        titulo: 'Cumplimiento por prestador y trimestre',
+        columnas: [{ titulo: 'Prestador' }, { titulo: 'NIT' }, { titulo: 'Municipio' }, { titulo: 'Contratos', tipo: 'numero' }, { titulo: 'Actas', tipo: 'numero' },
+          ...trims.map(t => ({ titulo: tituloTrim(t), tipo: 'pct' as const })),
+          { titulo: 'Programado', tipo: 'numero' }, { titulo: 'Ejecutado', tipo: 'numero' }, { titulo: '% Cumplimiento', tipo: 'pct' }, { titulo: 'Estado' }],
+        filas: lista.map(e => [e.nombre, e.nit, e.mun, e.contratos.size, e.actas,
+          ...trims.map(t => e.celdas[t.clave] ? pctDe(e.celdas[t.clave].programado, e.celdas[t.clave].ejecutado) : null),
+          e.prog, e.ejec, pctDe(e.prog, e.ejec), estadoCumplimiento(pctDe(e.prog, e.ejec))]),
+        totales: [['Total', '', '', new Set(consolidado.map(a => a._ck)).size, consolidado.length,
+          ...trims.map(t => totCol[t.clave] ? pctDe(totCol[t.clave].programado, totCol[t.clave].ejecutado) : null),
+          prog, ejec, pctTot, estadoCumplimiento(pctTot)]],
+      });
     }
-    utils.book_append_sheet(wb, utils.json_to_sheet(rows), unificado ? 'Actas' : 'Consolidado');
-    const nombre = unificado ? (unificado.contrato || unificado.titulo) : '';
-    writeFile(wb, unificado ? `Reporte_Unificado_${nombre.slice(0, 40).replace(/[^A-Za-z0-9-]+/g, '_')}.xlsx` : 'Reporte_Consolidado_Actas.xlsx');
+    const wb = utils.book_new();
+    agregarHoja(wb, 'Resumen', crearHoja({
+      titulo: unificado ? `Reporte unificado — ${unificado.contrato ? `contrato ${unificado.contrato} · ` : ''}${unificado.titulo}` : 'Reporte consolidado de actas de evaluación',
+      subtitulos: [unificado ? `NIT ${unificado.nit || '—'}${unificado.municipio ? ` · ${unificado.municipio}` : ''} · ${unificado.contratos} contrato${unificado.contratos !== 1 ? 's' : ''}` : 'DUSAKAWI EPSI — Evaluación Cápita Asistencial', ...subt],
+      secciones, notas: NOTAS_XLS,
+    }));
+    agregarHoja(wb, 'Actas', hojaActas('Actas incluidas (una fila por acta)', subt, consolidado));
+    agregarHoja(wb, 'Servicios por acta', hojaServicios('Cumplimiento de cada servicio en cada acta', subt, consolidado));
+    writeFile(wb, nombreArchivoXls(unificado ? `Reporte ${unificado.contrato || unificado.titulo}` : 'Reporte consolidado', fechaArchivo()));
   };
 
   // ── 2. RANKING ────────────────────────────────────────────────────────
@@ -349,12 +433,13 @@ export default function ReportesTab({ actas: actasEntrada, prestadores }: Props)
 
   const exportRankingXlsx = () => {
     const rows = ranking.map((e, i) => ({
-      '#': i+1, 'Prestador': e.nombre, 'Contrato': e.contrato, 'Régimen': e.regimen,
-      'N° Actas': e.actas, '% Promedio': e.pctAvg, '% Mínimo': e.min, '% Máximo': e.max,
+      'Puesto': i+1, 'Prestador': e.nombre, 'Contrato': e.contrato, 'Régimen': e.regimen,
+      'N° Actas': e.actas, '% Promedio': e.pctAvg, '% Mínimo': e.min, '% Máximo': e.max, 'Estado': estadoCumplimiento(e.pctAvg),
     }));
     const wb = utils.book_new();
-    utils.book_append_sheet(wb, utils.json_to_sheet(rows), 'Ranking');
-    writeFile(wb, 'Ranking_Prestadores.xlsx');
+    agregarHoja(wb, 'Ranking', hojaDesdeObjetos('Ranking de prestadores por % promedio de cumplimiento',
+      [`Cada fila es un registro de prestador (contrato + régimen) · Generado el ${fechaHoy()}`], rows, NOTAS_XLS));
+    writeFile(wb, nombreArchivoXls(`Ranking prestadores`, fechaArchivo()));
   };
 
   // Nombre corto para gráfica
@@ -383,17 +468,13 @@ export default function ReportesTab({ actas: actasEntrada, prestadores }: Props)
 
   const exportPrestadorXlsx = () => {
     if (!selPrest) return;
-    const rows = prestActas.map(a => {
-      const row: Record<string, string|number> = {
-        'N° Acta': a.numero, 'Período': a.periodoEvaluado, 'Fecha Acta': a.fechaActa, '% Global': a.pct,
-      };
-      a.servicios.forEach(s => { row[`${s.tipo} Prog.`] = s.programado; row[`${s.tipo} Ejec.`] = Math.min(ejecutadoServicio(s), s.programado); row[`${s.tipo} %`] = pctSvc(s.programado, ejecutadoServicio(s)); });
-      return row;
-    });
+    const a0 = prestActas[0];
+    const nombre = prestadores.find(p => p.id === selPrest)?.nombre || a0?.empresa || selPrest;
+    const subt = [`NIT ${a0?._nit || '—'} · Contrato ${a0?.contrato || '—'} · ${a0 ? regDe(a0) : ''} · Generado el ${fechaHoy()}`];
     const wb = utils.book_new();
-    utils.book_append_sheet(wb, utils.json_to_sheet(rows), 'Por Prestador');
-    const nombre = prestadores.find(p => p.id === selPrest)?.nombre || selPrest;
-    writeFile(wb, `Reporte_${nombre.slice(0,30).replace(/\s+/g,'_')}.xlsx`);
+    agregarHoja(wb, 'Actas', hojaActas(`Evolución de ${nombre}`, subt, prestActas));
+    agregarHoja(wb, 'Servicios por acta', hojaServicios(`Servicios de ${nombre} en cada acta`, subt, prestActas));
+    writeFile(wb, nombreArchivoXls(`Reporte ${nombre} ${a0?.contrato || ''}`, fechaArchivo()));
   };
 
   // ── 4. POR PERÍODO ────────────────────────────────────────────────────
@@ -407,18 +488,11 @@ export default function ReportesTab({ actas: actasEntrada, prestadores }: Props)
 
   const exportPeriodoXlsx = () => {
     if (!selPeriodo) return;
-    const rows = periodoData.map((a, i) => {
-      const row: Record<string, string|number> = {
-        '#': i+1, 'Prestador': a.empresa, 'Contrato': a.contrato, 'Régimen': a.regimen||'SUBSIDIADO',
-        'N° Acta': a.numero, 'Fecha Acta': a.fechaActa, '% Global': a.pct,
-      };
-      a.servicios.forEach(s => { row[`${s.tipo} %`] = pctSvc(s.programado, ejecutadoServicio(s)); });
-      return row;
-    });
+    const subt = [`${periodoData.length} acta${periodoData.length !== 1 ? 's' : ''}, de mayor a menor cumplimiento · Generado el ${fechaHoy()}`];
     const wb = utils.book_new();
-    const etq = selPeriodo === SIN_TRIM ? 'Sin periodo' : (trimestres.lista.find(t => t.clave === selPeriodo) ? `${trimestres.lista.find(t => t.clave === selPeriodo)!.codigo} ${trimestres.lista.find(t => t.clave === selPeriodo)!.ciclo}` : selPeriodo);
-    utils.book_append_sheet(wb, utils.json_to_sheet(rows), nombreHoja(etq));
-    writeFile(wb, `Reporte_Periodo_${etq.replace(/[^A-Za-z0-9]+/g,'_')}.xlsx`);
+    agregarHoja(wb, 'Actas', hojaActas(`Cumplimiento del período ${etiquetaTrim(selPeriodo)}`, subt, periodoData));
+    agregarHoja(wb, 'Servicios por acta', hojaServicios(`Servicios del período ${etiquetaTrim(selPeriodo)}`, subt, periodoData));
+    writeFile(wb, nombreArchivoXls(`Reporte periodo ${etiquetaTrim(selPeriodo).split('·')[0]}`, fechaArchivo()));
   };
 
   // ── 5. ESPECIALIDADES BÁSICAS ─────────────────────────────────────────
@@ -503,8 +577,12 @@ export default function ReportesTab({ actas: actasEntrada, prestadores }: Props)
       return r;
     });
     const wb = utils.book_new();
-    utils.book_append_sheet(wb, utils.json_to_sheet(rows), 'Especialidades Básicas');
-    writeFile(wb, `Especialidades_Basicas_${espView}.xlsx`);
+    agregarHoja(wb, 'Especialidades Básicas', hojaDesdeObjetos(
+      `Especialidades básicas por ${espView === 'prestador' ? 'prestador' : espView === 'municipio' ? 'municipio' : 'departamento'}`,
+      [`Período: ${espPeriodo ? etiquetaTrim(espPeriodo) : 'todos'} · Régimen: ${espReg ? espReg.toLowerCase() : 'ambos'} · Generado el ${fechaHoy()}`,
+       'Para cada especialidad: programado (Prog.), ejecutado (Ejec.) y % de cumplimiento; N/A = no contratada.'],
+      rows, NOTAS_XLS));
+    writeFile(wb, nombreArchivoXls(`Especialidades basicas ${espView}`, fechaArchivo()));
   };
 
   // ── Summary stats ──────────────────────────────────────────────────────
